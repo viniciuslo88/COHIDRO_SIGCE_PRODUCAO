@@ -1,0 +1,26 @@
+# --- PHP ---
+php/conn.php
+.env
+/vendor/
+composer.lock
+
+# --- Uploads/arquivos grandes ---
+/uploads/
+/assets/generated/
+/storage/
+/tmp/
+
+# --- Python/Streamlit ---
+.venv/
+/__pycache__/
+/*.pyc
+/.streamlit/secrets.toml
+
+# --- Node (se existir) ---
+node_modules/
+dist/
+.build/
+
+# --- SO / Gerais ---
+.DS_Store
+Thumbs.db
