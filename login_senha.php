@@ -7,8 +7,12 @@ date_default_timezone_set('America/Sao_Paulo');
 require_once __DIR__ . "/php/conn.php"; // $conn (mysqli)
 
 // ---------- Helpers ----------
-function e($s){ return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
-function only_digits($s){ return preg_replace('/\D/', '', (string)$s); }
+if (!function_exists('e')) {
+  function e($s){ return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+}
+if (!function_exists('only_digits')) {
+  function only_digits($s){ return preg_replace('/\D/', '', (string)$s); }
+}
 
 // CPF pode vir de GET (pós-primeiro_acesso), POST (envio do form) ou sessão (último CPF digitado)
 $cpf_raw = $_POST['cpf'] ?? ($_GET['cpf'] ?? ($_SESSION['login_candidate_cpf'] ?? ''));
@@ -27,7 +31,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if (empty($erros)) {
         $sql = "
-            SELECT id, nome, diretoria, funcao, status, celular, cpf, email, access_level, senha
+            SELECT id, nome, diretoria, funcao, status, celular, cpf, email, access_level,
+                   senha_hash, senha
               FROM usuarios_cohidro_sigce
              WHERE LPAD(REPLACE(REPLACE(REPLACE(IFNULL(cpf,''),'.',''),'-',''),' ',''), 11, '0') = LPAD(?, 11, '0')
              LIMIT 1
@@ -45,18 +50,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!$user) {
                 $erros[] = "CPF não encontrado.";
             } else {
-                if (empty($user['senha'])) {
+                // Preferir senha_hash (correto). Fallback para 'senha' se ainda existir legado.
+                $hash = (string)($user['senha_hash'] ?? '');
+                if ($hash === '') $hash = (string)($user['senha'] ?? '');
+
+                if ($hash === '') {
                     $_SESSION['flash_ok'] = "Digite seu CPF e cadastre sua senha.";
                     header("Location: /primeiro_acesso.php");
                     exit;
                 }
 
-                if (!password_verify($senha, $user['senha'])) {
+                if (!password_verify($senha, $hash)) {
                     $erros[] = "Senha incorreta.";
                 } else {
-                    if (password_needs_rehash($user['senha'], PASSWORD_DEFAULT)) {
+                    // Se rehash, grava no campo correto (senha_hash)
+                    if (password_needs_rehash($hash, PASSWORD_DEFAULT)) {
                         $novo_hash = password_hash($senha, PASSWORD_DEFAULT);
-                        $up = $conn->prepare("UPDATE usuarios_cohidro_sigce SET senha=? WHERE id=? LIMIT 1");
+                        $up = $conn->prepare("UPDATE usuarios_cohidro_sigce SET senha_hash=? WHERE id=? LIMIT 1");
                         if ($up) { $up->bind_param("si", $novo_hash, $user['id']); $up->execute(); $up->close(); }
                     }
 
@@ -174,7 +184,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
           <div class="form-text">Digite seu CPF</div>
         </div>
 
-        <!-- SENHA (inclusa mantendo o layout) -->
+        <!-- SENHA -->
         <div class="mb-4">
           <label class="form-label" for="senha">Senha</label>
           <input
@@ -186,10 +196,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             autocomplete="current-password">
         </div>
 
-        <!-- Botão grande e 100% largura como no print -->
         <button class="btn btn-primary w-100 py-2" type="submit">Continuar</button>
 
-        <!-- Links auxiliares, discretos -->
         <div class="mt-3 small">
           Primeiro acesso? <a href="primeiro_acesso.php">Cadastre-se.</a>
         </div>
@@ -200,7 +208,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     </div>
   </div>
 
-  <!-- Máscara simples de CPF (apenas visual). O back-end já normaliza para dígitos. -->
   <script>
     const cpfInput = document.getElementById('cpf');
     function maskCPF(v){
@@ -216,16 +223,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
       if(p4){ out += '-'+p4; }
       return out;
     }
-    cpfInput.addEventListener('input', (e)=>{
+    cpfInput.addEventListener('input', ()=>{
       const start = cpfInput.selectionStart;
       const before = cpfInput.value;
       cpfInput.value = maskCPF(cpfInput.value);
-      // manutenção aproximada do cursor
       const diff = cpfInput.value.length - before.length;
       cpfInput.setSelectionRange(start + (diff>0?1:0), start + (diff>0?1:0));
     });
 
-    // Ao enviar, garante que o campo vai como dígitos
     document.getElementById('loginForm').addEventListener('submit', ()=>{
       cpfInput.value = (cpfInput.value || '').replace(/\D/g,'').slice(0,11);
     });

@@ -1,339 +1,293 @@
 <?php
 // partials/form_emop_contratos_medicoes.php
-// Mostra medições salvas (emop_medicoes) + solicitações pendentes + modal com rascunho
 
-if (!function_exists('e')) { function e($v){ return htmlspecialchars($v ?? '', ENT_QUOTES, 'UTF-8'); } }
+if (!function_exists('e')) {
+  function e($v){ return htmlspecialchars($v ?? '', ENT_QUOTES, 'UTF-8'); }
+}
 function brl($n){ return 'R$ '.number_format((float)$n, 2, ',', '.'); }
 function pct($n){ return number_format((float)$n, 2, ',', '.').'%' ; }
 
-$nivel = intval($_SESSION['nivel'] ?? ($_SESSION['role'] ?? 1));
-$isSalvarDireto = ($nivel === 2 || $nivel === 5);
-
-// ===== ids/valores base vindos do include pai =====
 $__cid = (int)($id ?? ($row['id'] ?? 0));
 
-/*
- * Valor do contrato para cálculo de % liquidado:
- * preferimos Valor_Total_Do_Contrato_Novo (já com aditivos/reajustes);
- * se estiver vazio, caímos em Valor_Do_Contrato.
- */
+// Valor total do contrato para cálculo de percentual
 $__valor_total_contrato = (float)($row['Valor_Total_Do_Contrato_Novo'] ?? 0);
 if ($__valor_total_contrato <= 0) {
   $__valor_total_contrato = (float)($row['Valor_Do_Contrato'] ?? 0);
 }
 
-/*
- * Liquidado anterior “global” exibido no topo (saldo contratual).
- * Aqui ele é usado apenas no modal; a tabela de medições é recalculada linha a linha.
- */
-$__liquidado_anterior = (float)(
-  $row['Valor_Liquidado_Acumulado']
-  ?? $row['Medicao_Anterior_Acumulada_RS']
-  ?? 0
-);
+// Nível de permissão (nível >=2 pode, mas coh_pode_alterar ainda filtra 24h / created_by)
+$tem_permissao_geral = isset($user_level) ? ($user_level >= 2) : true;
 
-// ===== Campos hidden globais de rascunho (mantidos) =====
-if (!defined('COH_DRAFT_INPUTS')) { define('COH_DRAFT_INPUTS', true);
+require_once __DIR__ . '/../php/medicoes_lib.php';
+
+// Busca medições já salvas + campo liquidado_anterior (da lib)
+$__medicoes_salvas = [];
+if ($__cid > 0) {
+  $__medicoes_salvas = coh_fetch_medicoes_with_prev($conn, $__cid);
+}
+
+// Liquidado anterior mostrado no modal (último acumulado salvo)
+if (!empty($__medicoes_salvas)) {
+    $acumulado = 0.0;
+    foreach ($__medicoes_salvas as $m) {
+        $acumulado += (float)($m['valor_rs'] ?? 0);
+    }
+    $__liquidado_anterior = $acumulado;
+} else {
+    $__liquidado_anterior = (float)($row['Valor_Liquidado_Acumulado'] ?? $row['Medicao_Anterior_Acumulada_RS'] ?? 0);
+}
+
+// Campos hidden e Scripts de rascunho (compartilhados com Aditivos/Reajustes)
+// Os inputs são criados aqui uma única vez.
+if (!defined('COH_DRAFT_INPUTS')) {
+  define('COH_DRAFT_INPUTS', true);
   echo '<input type="hidden" name="novas_medicoes_json"   id="novas_medicoes_json"   value="">' . PHP_EOL;
   echo '<input type="hidden" name="novos_aditivos_json"   id="novos_aditivos_json"   value="">' . PHP_EOL;
   echo '<input type="hidden" name="novos_reajustes_json"  id="novos_reajustes_json"  value="">' . PHP_EOL;
 }
 
-// ===== Script básico de rascunho (mantido) =====
-if (!defined('COH_DRAFT_JS')) { define('COH_DRAFT_JS', true); echo <<<HTML
-<script>
-window.COH = window.COH || {};
-COH.draft = COH.draft || { medicoes: [], aditivos: [], reajustes: [] };
-
-function cohSetHiddenDraft(){
-  var m=document.getElementById('novas_medicoes_json'),
-      a=document.getElementById('novos_aditivos_json'),
-      r=document.getElementById('novos_reajustes_json');
-  if(m)m.value=JSON.stringify(COH.draft.medicoes);
-  if(a)a.value=JSON.stringify(COH.draft.aditivos);
-  if(r)r.value=JSON.stringify(COH.draft.reajustes);
-}
-
-function cohRenderDraft(listId, arr){
-  var ul=document.getElementById(listId); if(!ul) return;
-  ul.innerHTML='';
-  arr.forEach(function(item, idx){
-    var li=document.createElement('li');
-    li.className='d-flex align-items-start justify-content-between border rounded px-2 py-1 mb-1';
-    li.innerHTML='<div><strong>'+(item._label||'Item')+'</strong><div class="small text-secondary">'+(item._desc||'')+'</div></div>'
-      +'<button type="button" class="btn btn-sm btn-outline-danger ms-2" data-remove="'+idx+'">Excluir</button>';
-    li.querySelector('button[data-remove]').addEventListener('click', function(ev){
-      ev.preventDefault(); ev.stopPropagation();
-      arr.splice(idx,1); cohSetHiddenDraft(); cohRenderDraft(listId, arr);
-    });
-    ul.appendChild(li);
-  });
-}
-
-window.cohAddMedicao=function(p){
-  var l='Medição de '+(p.data_medicao||'');
-  var d='Valor: '+(p.valor_rs||'')+' · Percentual: '+(p.percentual||'');
-  COH.draft.medicoes.push(Object.assign({_label:l,_desc:d}, p));
-  cohSetHiddenDraft(); cohRenderDraft('draft-list-medicoes', COH.draft.medicoes);
-};
-
-document.addEventListener('submit', function(ev){
-  var f=ev.target; if(!f||!f.tagName||f.tagName.toLowerCase()!=='form') return;
-  cohSetHiddenDraft();
-}, true);
-</script>
-HTML;
-}
-
-// ===== BUSCA: Medições salvas em emop_medicoes =====
-require_once __DIR__ . '/../php/medicoes_lib.php';
-$__medicoes_salvas = [];
-if ($__cid > 0) {
-  $__medicoes_salvas = coh_fetch_medicoes_with_prev($conn, $__cid); // já ordenadas
-}
-
-// ===== BUSCA: Solicitações pendentes (payload novas_medicoes) =====
-$__pend_medicoes = [];
-if ($__cid > 0) {
-  $sqlPend = "SELECT payload_json FROM coordenador_inbox
-              WHERE contrato_id=? AND status='PENDENTE'
-              ORDER BY id DESC LIMIT 5";
-  if ($st=$conn->prepare($sqlPend)) {
-    $st->bind_param('i',$__cid); $st->execute();
-    $rs=$st->get_result();
-    while($r=$rs->fetch_assoc()){
-      $pl = json_decode((string)$r['payload_json'], true);
-      if (is_array($pl) && !empty($pl['novas_medicoes']) && is_array($pl['novas_medicoes'])) {
-        foreach ($pl['novas_medicoes'] as $m) {
-          $__pend_medicoes[] = [
-            'data_medicao'  => $m['data_medicao'] ?? $m['data'] ?? '',
-            'valor_rs'      => $m['valor_rs'] ?? $m['valor'] ?? '',
-            'acumulado_rs'  => $m['acumulado_rs'] ?? $m['acumulado'] ?? '',
-            'percentual'    => $m['percentual'] ?? $m['perc'] ?? '',
-            'obs'           => $m['obs'] ?? $m['observacao'] ?? '',
-          ];
-        }
-      }
-    }
-    $st->close();
-  }
-}
+// (O JS base de COH.draft/cohRenderDraft veio do arquivo de Aditivos)
 ?>
-<style>
-  .coh-med-table thead th { white-space: nowrap; }
-  .coh-badge-pendente { font-size:.75rem; }
-</style>
 
-<!-- LISTA DE RASCUNHOS LOCAIS (cliente) -->
 <ul id="draft-list-medicoes" class="list-unstyled mb-3"></ul>
+<button type="button" class="btn btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modalMedicao">
+  + Inserir Medição
+</button>
 
-<!-- Botão + Modal -->
-<button type="button" class="btn btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modalMedicao">+ Adicionar Medição</button>
-
-<div class="mt-3"></div>
-
-<!-- TABELA: Medições salvas no banco -->
-<?php if (!empty($__medicoes_salvas)): ?>
-  <div class="table-responsive">
-    <table class="table table-sm table-hover align-middle coh-med-table">
-      <thead class="table-light">
-        <tr>
-          <th>Data</th>
-          <th>Liquidado anterior</th>
-          <th>Valor da medição (R$)</th>
-          <th>Liquidado acumulado</th>
-          <th>% Liquidado</th>
-          <th class="text-muted">Origem</th>
-        </tr>
-      </thead>
-      <tbody>
-        <?php
-          // Cálculo sequencial baseado no valor da medição,
-          // usando o valor TOTAL do contrato (com aditivos/reajustes) como denominador
-          $running_acumulado = 0.0;
-        ?>
-        <?php foreach ($__medicoes_salvas as $m): ?>
-          <?php
-            $valor_med = (float)($m['valor_rs'] ?? 0);
-            $liq_ant   = $running_acumulado;
-            $running_acumulado += $valor_med;
-            $acumulado = $running_acumulado;
-
-            $percentual_linha = null;
-            if ($__valor_total_contrato > 0) {
-              $percentual_linha = ($acumulado / $__valor_total_contrato) * 100.0;
-            }
-
-            $data_fmt = '';
-            if (!empty($m['data_medicao'])) {
-              $ts = strtotime($m['data_medicao']);
-              $data_fmt = $ts ? date('d/m/Y', $ts) : $m['data_medicao'];
-            }
-          ?>
-          <tr title="<?= e(trim(($m['obs'] ?? '') !== '' ? 'Obs: '.$m['obs'] : '')) ?>">
-            <td><?= $data_fmt !== '' ? e($data_fmt) : '—' ?></td>
-            <td><?= brl($liq_ant) ?></td>
-            <td><?= brl($valor_med) ?></td>
-            <td><?= brl($acumulado) ?></td>
-            <td><?= ($percentual_linha !== null) ? pct($percentual_linha) : '—' ?></td>
-            <td><span class="badge text-bg-success">Banco</span></td>
+<div class="mt-4">
+  <h6>Histórico de Medições Salvas</h6>
+  <?php if (!empty($__medicoes_salvas)): ?>
+    <div class="table-responsive">
+      <table class="table table-sm table-hover align-middle">
+        <thead class="table-light">
+          <tr>
+            <th>Data</th>
+            <th>Liquidado anterior</th>
+            <th>Valor (R$)</th>
+            <th>Acumulado</th>
+            <th>%</th>
+            <th class="text-end">Ações</th>
           </tr>
-        <?php endforeach; ?>
-      </tbody>
-    </table>
-  </div>
-<?php else: ?>
-  <div class="text-muted small">Nenhuma medição salva no banco ainda.</div>
-<?php endif; ?>
+        </thead>
+        <tbody>
+          <?php $running=0.0; ?>
+          <?php foreach ($__medicoes_salvas as $m): ?>
+            <?php
+              $valor   = (float)($m['valor_rs'] ?? 0);
+              $liq_ant = $running;
+              $running += $valor;
+              $acum    = $running;
+              $pct_line = $__valor_total_contrato > 0 ? (($acum / $__valor_total_contrato) * 100.0) : null;
 
-<!-- TABELA: Solicitações pendentes (ainda não aprovadas) -->
-<?php if (!empty($__pend_medicoes)): ?>
-  <div class="mt-3"></div>
-  <div class="table-responsive">
-    <table class="table table-sm table-hover align-middle coh-med-table">
-      <thead class="table-warning">
-        <tr>
-          <th colspan="6">
-            Solicitações pendentes de aprovação
-            <span class="badge text-bg-warning coh-badge-pendente">PENDENTE</span>
-          </th>
-        </tr>
-        <tr>
-          <th>Data</th>
-          <th>Liquidado anterior</th>
-          <th>Valor da medição (R$)</th>
-          <th>Liquidado acumulado</th>
-          <th>% Liquidado</th>
-          <th class="text-muted">Origem</th>
-        </tr>
-      </thead>
-      <tbody>
-        <?php foreach ($__pend_medicoes as $m): ?>
-          <?php
-            $fmtNum = function($v){
-              if ($v === '' || $v === null) return null;
-              $tmp = preg_replace('/[^\d,\.]/','',(string)$v);
-              $tmp = str_replace('.','',$tmp);
-              $tmp = str_replace(',','.',$tmp);
-              return is_numeric($tmp) ? (float)$tmp : null;
-            };
-            $val = $fmtNum($m['valor_rs'] ?? null);
-            $acu = $fmtNum($m['acumulado_rs'] ?? null);
-            $per = $fmtNum($m['percentual'] ?? null);
-            if ($per === null && $__valor_total_contrato > 0 && $acu !== null) {
-              $per = ($acu / $__valor_total_contrato) * 100.0;
-            }
-          ?>
-          <tr title="<?= e(trim(($m['obs'] ?? '') !== '' ? 'Obs: '.$m['obs'] : '')) ?>">
-            <td><?= e(($m['data_medicao'] ?? '') ?: ($m['data'] ?? '')) ?></td>
-            <td>—</td>
-            <td><?= $val !== null ? brl($val) : '—' ?></td>
-            <td><?= $acu !== null ? brl($acu) : '—' ?></td>
-            <td><?= $per !== null ? pct($per) : '—' ?></td>
-            <td><span class="badge text-bg-warning">Solicitado</span></td>
-          </tr>
-        <?php endforeach; ?>
-      </tbody>
-    </table>
-  </div>
-<?php endif; ?>
+              // Regra 24h + created_by (helper vindo da lib)
+              $pode_mexer = function_exists('coh_pode_alterar')
+                  ? coh_pode_alterar($m['created_at'] ?? null, $tem_permissao_geral, $m['created_by'] ?? null)
+                  : $tem_permissao_geral;
 
-<!-- ===== MODAL ===== -->
-<div class="modal fade" id="modalMedicao" tabindex="-1" aria-hidden="true">
-  <div class="modal-dialog modal-lg modal-dialog-centered"><div class="modal-content">
-    <div class="modal-header">
-      <h5 class="modal-title">Nova Medição</h5>
-      <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+              // Cálculo do tempo restante (segundos) – usado só para o contador visual
+              $segundos_restantes = 0;
+              if (!empty($m['created_at'])) {
+                  $criado_em = strtotime($m['created_at']);
+                  $segundos_restantes = 86400 - (time() - $criado_em);
+                  if ($segundos_restantes < 0) $segundos_restantes = 0;
+              }
+            ?>
+            <tr>
+              <td><?= !empty($m['data_medicao']) ? date('d/m/Y', strtotime($m['data_medicao'])) : '—' ?></td>
+              <td><?= brl($liq_ant) ?></td>
+              <td><?= brl($valor) ?></td>
+              <td><?= brl($acum) ?></td>
+              <td><?= $pct_line!==null ? pct($pct_line) : '—' ?></td>
+              <td class="text-end" style="min-width: 140px;">
+                <?php if ($pode_mexer): ?>
+                  <div class="btn-group btn-group-sm mb-1">
+                    <button type="button" class="btn btn-outline-secondary"
+                            onclick='cohEditDbItem("medicao", <?= json_encode($m) ?>)' title="Editar">
+                      <i class="bi bi-pencil"></i>
+                    </button>
+                    <button type="button" class="btn btn-outline-danger"
+                            onclick="cohDeleteDbItem('medicao', <?= (int)$m['id'] ?>)" title="Excluir">
+                      <i class="bi bi-trash"></i>
+                    </button>
+                  </div>
+
+                  <?php if ($segundos_restantes > 0): ?>
+                    <!-- Timer 24h: só aparece enquanto ainda há tempo -->
+                    <div class="text-danger small fw-bold timer-24h"
+                         data-seconds="<?= $segundos_restantes ?>" style="font-size: 0.7rem;">
+                      Calculando...
+                    </div>
+                  <?php else: ?>
+                    <!-- Se por algum motivo já estiver zerado aqui, mostra apenas Salvo -->
+                    <span class="badge text-bg-success">Salvo</span>
+                  <?php endif; ?>
+
+                <?php else: ?>
+                  <!-- Fora da janela de 24h: sem botões, apenas badge verde -->
+                  <span class="badge text-bg-success">Salvo</span>
+                <?php endif; ?>
+              </td>
+            </tr>
+          <?php endforeach; ?>
+        </tbody>
+      </table>
     </div>
+  <?php else: ?>
+    <div class="text-muted small">Nenhuma medição salva.</div>
+  <?php endif; ?>
+</div>
 
-    <form method="post">
+<div class="modal fade" id="modalMedicao" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">Nova Medição</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
       <div class="modal-body">
         <div class="row g-3">
           <div class="col-md-4">
             <label class="form-label">Data</label>
             <input type="date" name="data_medicao" class="form-control">
           </div>
-
-          <!-- Liquidado anterior (view) -->
           <div class="col-md-4">
             <label class="form-label">Liquidado anterior (R$)</label>
-            <input type="text" class="form-control" id="med_liq_ant_view" value="<?= brl($__liquidado_anterior) ?>" readonly>
+            <input type="text" class="form-control" id="med_liq_ant_view"
+                   value="<?= brl($__liquidado_anterior) ?>" readonly>
           </div>
-
           <div class="col-md-4">
             <label class="form-label">Valor da medição (R$)</label>
             <input type="text" name="valor_rs" class="form-control" id="med_valor_rs" placeholder="0,00">
           </div>
-
           <div class="col-md-12">
             <label class="form-label">Liquidado acumulado (R$)</label>
-            <input type="text" name="acumulado_rs" class="form-control" id="med_acumulado_rs" placeholder="0,00" readonly>
+            <input type="text" name="acumulado_rs" class="form-control" id="med_acumulado_rs" readonly>
           </div>
-
           <div class="col-md-12">
             <label class="form-label">% Liquidado</label>
-            <input type="text" name="percentual" class="form-control" id="med_percentual" placeholder="0,00" readonly>
+            <input type="text" name="percentual" class="form-control" id="med_percentual" readonly>
           </div>
-
           <div class="col-12">
             <label class="form-label">Observação</label>
             <textarea name="observacao" class="form-control" rows="2"></textarea>
           </div>
         </div>
       </div>
-
       <div class="modal-footer">
         <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancelar</button>
-
-        <?php if ($isSalvarDireto): ?>
-          <button type="submit" class="btn btn-primary" name="action" value="salvar">Salvar</button>
-        <?php else: ?>
-          <button type="button" class="btn btn-primary" onclick="(function(){
-            var root=document.getElementById('modalMedicao');
-            var data_medicao=root.querySelector('input[name=data_medicao]')?.value||'';
-            var valor_rs=root.querySelector('input[name=valor_rs]')?.value||'';
-            var acumulado_rs=root.querySelector('input[name=acumulado_rs]')?.value||'';
-            var percentual=root.querySelector('input[name=percentual]')?.value||'';
-            var observacao=root.querySelector('textarea[name=observacao]')?.value||'';
-            if(window.cohAddMedicao) window.cohAddMedicao({data_medicao,valor_rs,acumulado_rs,percentual,observacao});
-            var m=bootstrap.Modal.getInstance(root); if(m)m.hide();
-          })();">Salvar</button>
-        <?php endif; ?>
+        <button type="button" class="btn btn-primary" onclick="salvarMedicaoNoDraft()">Inserir à Lista</button>
       </div>
-    </form>
-  </div></div>
+    </div>
+  </div>
 </div>
 
-<!-- Cálculo: acumulado/% ao digitar -->
 <script>
+function salvarMedicaoNoDraft() {
+    var root = document.getElementById('modalMedicao');
+    if (!root) return;
+
+    var p = {
+        data_medicao: root.querySelector('input[name="data_medicao"]')?.value || '',
+        valor_rs:      root.querySelector('input[name="valor_rs"]')?.value || '',
+        acumulado_rs:  root.querySelector('input[name="acumulado_rs"]')?.value || '',
+        percentual:    root.querySelector('input[name="percentual"]')?.value || '',
+        observacao:    root.querySelector('textarea[name="observacao"]')?.value || ''
+    };
+
+    // Validação simples
+    if (!p.data_medicao && !p.valor_rs && !p.observacao) {
+        alert('Preencha ao menos data, valor ou observação.');
+        return;
+    }
+
+    // 1) Adiciona ao draft visual
+    if (window.cohAddMedicao) {
+        window.cohAddMedicao(p);
+    }
+
+    // 2) Atualiza hidden "novas_medicoes_json" imediatamente
+    try {
+        var form = document.querySelector('form[data-form="emop-contrato"]') || document.getElementById('coh-form');
+        if (form) {
+            var inp = form.querySelector('input[name="novas_medicoes_json"]');
+            if (!inp) {
+                inp = document.createElement('input');
+                inp.type = 'hidden';
+                inp.name = 'novas_medicoes_json';
+                inp.id   = 'novas_medicoes_json';
+                form.appendChild(inp);
+            }
+            var arr = [];
+            if (inp.value && inp.value.trim() !== '' && inp.value.trim() !== '[]') {
+                try { arr = JSON.parse(inp.value); } catch(e){ arr = []; }
+            }
+            arr.push(p);
+            inp.value = JSON.stringify(arr);
+        }
+    } catch(e){
+        console.error('Erro ao atualizar novas_medicoes_json:', e);
+    }
+
+    // 3) Sincroniza global (extra)
+    if (window.cohForceSync) window.cohForceSync();
+
+    // 4) Limpa campos (mantém o "liquidado anterior" exibido)
+    root.querySelectorAll('input[name="data_medicao"], input[name="valor_rs"], input[name="acumulado_rs"], input[name="percentual"], textarea[name="observacao"]').forEach(function(el){
+        el.value = '';
+    });
+
+    // 5) Fecha modal
+    var m = bootstrap.Modal.getInstance(root);
+    if (m) m.hide();
+}
+
 (function(){
-  const LIQ_ANT  = <?= json_encode((float)$__liquidado_anterior) ?>;
-  const VLR_TOT  = <?= json_encode((float)$__valor_total_contrato) ?>;
+  const LIQ_ANT = <?= json_encode($__liquidado_anterior) ?>;
+  const VLR_TOT = <?= json_encode($__valor_total_contrato) ?>;
+
   function brlToFloat(str){
     if(!str) return 0;
-    str = (str+'').replace(/\./g,'').replace(',', '.');
+    str = String(str).trim();
+    str = str.replace(/\./g,'').replace(',', '.');
     var n = parseFloat(str);
     return isNaN(n) ? 0 : n;
   }
-  function fmtBRL(n){ return (n||0).toFixed(2).replace('.',',').replace(/\B(?=(\d{3})+(?!\d))/g,'.'); }
-  function fmtPCT(n){ return (n||0).toFixed(2).replace('.',','); }
-
-  function recalc(){
-    var inpValor = document.getElementById('med_valor_rs');
-    var inpAcum  = document.getElementById('med_acumulado_rs');
-    var inpPct   = document.getElementById('med_percentual');
-    if(!inpValor || !inpAcum || !inpPct) return;
-
-    var v  = brlToFloat(inpValor.value);
-    var ac = (LIQ_ANT || 0) + (v || 0);
-    var pc = VLR_TOT > 0 ? (ac / VLR_TOT) * 100.0 : 0;
-
-    inpAcum.value = fmtBRL(ac);
-    inpPct.value  = fmtPCT(pc);
+  function fmtBRL(n){
+    try {
+      return n.toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
+    } catch(e){
+      var s = (Math.round(n*100)/100).toFixed(2);
+      return s.replace('.',',').replace(/\B(?=(\d{3})+(?!\d))/g,'.');
+    }
+  }
+  function fmtPCT(n){
+    var s = (Math.round(n*100)/100).toFixed(2);
+    return s.replace('.',',');
   }
 
-  document.addEventListener('input',  function(ev){ if (ev.target && ev.target.id === 'med_valor_rs') recalc(); });
-  document.addEventListener('change', function(ev){ if (ev.target && ev.target.id === 'med_valor_rs') recalc(); });
-  recalc();
+  function recalc(){
+    var inpVal = document.getElementById('med_valor_rs');
+    var inpAc  = document.getElementById('med_acumulado_rs');
+    var inpPc  = document.getElementById('med_percentual');
+    if(!inpVal || !inpAc || !inpPc) return;
+
+    var v = brlToFloat(inpVal.value);
+    var ac = (LIQ_ANT || 0) + v;
+    var pc = VLR_TOT > 0 ? (ac / VLR_TOT) * 100 : 0;
+
+    inpAc.value = fmtBRL(ac);
+    inpPc.value = fmtPCT(pc);
+  }
+
+  document.addEventListener('input', function(ev){
+    if (ev.target && ev.target.id === 'med_valor_rs') recalc();
+  });
+
+  var modal = document.getElementById('modalMedicao');
+  if (modal) {
+    modal.addEventListener('shown.bs.modal', function(){
+      setTimeout(recalc, 130);
+    });
+  }
 })();
 </script>

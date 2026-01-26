@@ -55,6 +55,7 @@ $currentPage = basename($_SERVER['PHP_SELF']);
         try {
           if (document.cookie.indexOf('coh_sidebar_state=1') !== -1) {
             document.documentElement.classList.add('sidebar-collapsed');
+            // body ainda pode não existir aqui; mesmo assim mantive sua lógica intacta
             document.body.classList.add('sidebar-collapsed');
           }
         } catch (e) {}
@@ -77,15 +78,13 @@ $currentPage = basename($_SERVER['PHP_SELF']);
       rel="stylesheet"
     />
 
+    <!-- ✅ Flatpickr (calendário para .date-br) -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
+    <script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
+    <script src="https://cdn.jsdelivr.net/npm/flatpickr/dist/l10n/pt.js"></script>
+
     <!-- Seu CSS global -->
     <link rel="stylesheet" href="/assets/app.css" />
-
-    <!-- CSS específico por página (opcional) -->
-    <?php
-      if ($currentPage === 'form_contratos.php') {
-        echo '<link rel="stylesheet" href="/assets/css/form_contratos.css">';
-      }
-    ?>
 
     <!-- Garantias mínimas sem alterar layout -->
     <style>
@@ -103,7 +102,7 @@ $currentPage = basename($_SERVER['PHP_SELF']);
   </head>
   <body>
 
-  <?php if (in_array($currentPage, ['index.php', 'form_contratos.php'], true)) : ?>
+  <?php if (in_array($currentPage, ['index.php', 'form_contratos.php', 'ajuda_faq.php'], true)) : ?>
     <!-- Splash de abertura (apenas index.php e form_contratos.php) -->
     <div id="coh-splash" class="coh-splash">
       <div class="coh-splash-inner">

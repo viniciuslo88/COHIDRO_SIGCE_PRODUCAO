@@ -25,7 +25,9 @@ require_once __DIR__ . '/php/medicoes_lib.php';
 require_once __DIR__ . '/php/aditivos_lib.php';
 require_once __DIR__ . '/php/reajustes_lib.php';
 
-function e($s){ return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+if (!function_exists('e')) {
+  function e($s){ return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+}
 
 // ===== Usuário / nível / diretoria =====
 function fetch_user_row(mysqli $conn): array {
@@ -49,7 +51,6 @@ function fetch_user_row(mysqli $conn): array {
 $_USER      = fetch_user_row($conn);
 $user_level = (int)($_USER['access_level'] ?? ($_SESSION['role'] ?? 0));
 $user_dir   = trim((string)($_USER['diretoria'] ?? ($_SESSION['diretoria'] ?? '')));
-$user_name  = trim((string)($_USER['nome'] ?? ($_SESSION['nome'] ?? '')));
 if ($user_dir === 'DIRIM') $user_dir = 'DIRM';
 if ($user_level > 0) $_SESSION['role'] = $user_level;
 if ($user_dir   !== '') $_SESSION['diretoria'] = $user_dir;
@@ -66,13 +67,49 @@ function build_scope_for_select_simple(mysqli $conn, string $alias, int $access_
 $HIDE_FORM   = $HIDE_FORM ?? false;
 $contrato_id = (int)($_GET['id'] ?? $_POST['contrato_id'] ?? 0);
 $is_new      = isset($_GET['new']);
-$can_edit_immediately = in_array($user_level, [2,5], true) || (function_exists('can_edit_immediately') ? (bool)can_edit_immediately() : false);
 
-// ===== Util: decodifica arrays JSON do form =====
+// === REGRAS DE PERMISSÃO / FLUXO HIERÁRQUICO ===
+// Nível 1 (Fiscal) -> só solicita aprovação
+// Nível 5 (Gerenciamento) -> salva direto
+$can_edit_immediately = ($user_level === 5); // Gerente/Admin
+$can_request_approval = ($user_level === 1); // Fiscal
+$is_read_only = !($can_edit_immediately || $can_request_approval);
+
+// =========================================================================
+// [AUXILIAR] Limpeza de Moeda (BR -> US) e JSON
+// =========================================================================
+function coh_clean_currency($val) {
+  if ($val === null) return null;
+  if (is_string($val)) {
+    $val = trim($val);
+    if ($val === '') return null;
+  }
+  if (is_numeric($val)) return $val;
+
+  $val = preg_replace('/[^\d.,\-]/', '', (string)$val);
+  if ($val === '') return null;
+
+  if (strpos($val, ',') !== false) {
+    $val = str_replace('.', '', $val);
+    $val = str_replace(',', '.', $val);
+  }
+  return $val;
+}
+
 $decode_json_array = function($v){
-  if (is_string($v)) { $d = json_decode($v, true); return is_array($d) ? $d : []; }
-  return is_array($v) ? $v : [];
+  if (is_array($v)) return $v;
+  if (empty($v) || !is_string($v)) return [];
+  $v = trim($v);
+  if ($v === '' || $v === '[]') return [];
+  $d = json_decode($v, true);
+  if (is_string($d)) $d = json_decode($d, true);
+  if (json_last_error() !== JSON_ERROR_NONE) {
+    $v_clean = stripslashes($v);
+    $d = json_decode($v_clean, true);
+  }
+  return is_array($d) ? $d : [];
 };
+
 $get_array_from_post = function(array $keys) use ($decode_json_array) {
   foreach ($keys as $k) {
     if (isset($_POST[$k]) && $_POST[$k] !== '') {
@@ -82,7 +119,78 @@ $get_array_from_post = function(array $keys) use ($decode_json_array) {
   return [];
 };
 
-// ===== Garantia mínima do schema do inbox (leve e focada) =====
+// === FUNÇÃO DE FILTRAGEM DE ITENS (Remove vazios) ===
+function coh_filter_items($raw_list, $type) {
+  $clean_list = [];
+  if (!is_array($raw_list)) return [];
+
+  foreach ($raw_list as $it) {
+    $isValid = false;
+
+    if ($type === 'medicao') {
+      $temData  = !empty($it['data_medicao']) || !empty($it['data']);
+      $temValor = isset($it['valor_rs']) && trim((string)$it['valor_rs']) !== '';
+      if ($temData || $temValor) {
+        if (isset($it['valor_rs']))      $it['valor_rs']      = coh_clean_currency($it['valor_rs']);
+        if (isset($it['acumulado_rs']))  $it['acumulado_rs']  = coh_clean_currency($it['acumulado_rs']);
+        if (isset($it['percentual']))    $it['percentual']    = coh_clean_currency($it['percentual']);
+        $isValid = true;
+      }
+    }
+    elseif ($type === 'aditivo') {
+      if (!empty($it['numero_aditivo']) || !empty($it['valor_aditivo_total']) || !empty($it['tipo']) || !empty($it['novo_prazo']) || !empty($it['observacao'])) {
+        if (isset($it['valor_aditivo_total']))       $it['valor_aditivo_total']      = coh_clean_currency($it['valor_aditivo_total']);
+        if (isset($it['valor_total_apos_aditivo']))  $it['valor_total_apos_aditivo'] = coh_clean_currency($it['valor_total_apos_aditivo']);
+        $isValid = true;
+      }
+    }
+    elseif ($type === 'reajuste') {
+      if (!empty($it['data_base']) || !empty($it['percentual']) || !empty($it['valor_total_apos_reajuste'])) {
+        if (isset($it['percentual']))                  $it['percentual']              = coh_clean_currency($it['percentual']);
+        if (isset($it['valor_total_apos_reajuste']))   $it['valor_total_apos_reajuste'] = coh_clean_currency($it['valor_total_apos_reajuste']);
+        $isValid = true;
+      }
+    }
+
+    if ($isValid) $clean_list[] = $it;
+  }
+  return $clean_list;
+}
+
+// === COMPARAÇÃO INTELIGENTE ===
+function coh_values_differ($db_val, $form_val, $col_name) {
+  $v_db   = trim((string)$db_val);
+  $v_form = trim((string)$form_val);
+  if ($v_db === '' && $v_form === '') return false;
+
+  if (preg_match('/Date|Data|Inicio|Fim|Assinatura/i', (string)$col_name)) {
+    if (preg_match('~^(\d{2})/(\d{2})/(\d{4})$~', $v_form, $m)) $v_form = "{$m[3]}-{$m[2]}-{$m[1]}";
+    $v_db   = substr($v_db, 0, 10);
+    $v_form = substr($v_form, 0, 10);
+  }
+
+  if (preg_match('/Valor|Saldo|Percentual|Dias/i', (string)$col_name)) {
+    $f_db   = (float)coh_clean_currency($v_db);
+    $f_form = (float)coh_clean_currency($v_form);
+    if (abs($f_db - $f_form) < 0.001) return false;
+    return true;
+  }
+
+  return $v_db !== $v_form;
+}
+
+// === FUNÇÃO DE PERMISSÃO ===
+if (!function_exists('coh_pode_alterar')) {
+  function coh_pode_alterar($created_at, $tem_permissao_nivel = true) {
+    if (empty($created_at)) return true;
+    if (!$tem_permissao_nivel) return false;
+    $timestamp_criacao = strtotime((string)$created_at);
+    if ($timestamp_criacao === false || $timestamp_criacao < 0) return false;
+    return (time() - $timestamp_criacao) <= 86400;
+  }
+}
+
+// ===== Garantia mínima do schema do inbox =====
 function ensure_coordenador_inbox_schema(mysqli $conn): void {
   $conn->query("CREATE TABLE IF NOT EXISTS coordenador_inbox(
     id INT NOT NULL AUTO_INCREMENT,
@@ -92,29 +200,102 @@ function ensure_coordenador_inbox_schema(mysqli $conn): void {
     payload_json LONGTEXT,
     status VARCHAR(20) DEFAULT 'PENDENTE',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NULL,
     processed_by INT NULL,
     processed_at DATETIME NULL,
     reason TEXT NULL,
     PRIMARY KEY (id),
     KEY (contrato_id)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+}
 
-  $q = $conn->query("SHOW COLUMNS FROM coordenador_inbox LIKE 'id'");
-  if ($q && ($col = $q->fetch_assoc())) {
-    $extra = strtoupper((string)$col['Extra']);
-    if (strpos($extra, 'AUTO_INCREMENT') === false) {
-      $conn->query("ALTER TABLE coordenador_inbox MODIFY id INT NOT NULL AUTO_INCREMENT");
+/* ============================================================
+   Auditoria de alterações de contrato (Gerenciamento)
+   ✅ inclui detalhes_json (antes/depois) e garante coluna em bases antigas
+============================================================ */
+function ensure_contratos_log_schema(mysqli $conn): void {
+  $conn->query("CREATE TABLE IF NOT EXISTS emop_contratos_log (
+    id INT NOT NULL AUTO_INCREMENT,
+    contrato_id INT NOT NULL,
+    usuario_id INT NULL,
+    usuario_nome VARCHAR(150) NULL,
+    diretoria VARCHAR(100) NULL,
+    acao VARCHAR(50) NULL,
+    detalhes TEXT NULL,
+    detalhes_json LONGTEXT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_contrato (contrato_id),
+    KEY idx_created_at (created_at)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+  // garante coluna detalhes_json mesmo em tabelas antigas
+  $has = false;
+  if ($rs = $conn->query("SHOW COLUMNS FROM emop_contratos_log")) {
+    while ($c = $rs->fetch_assoc()) {
+      if (strcasecmp($c['Field'], 'detalhes_json') === 0) { $has = true; break; }
     }
+    $rs->free();
+  }
+  if (!$has) {
+    $conn->query("ALTER TABLE emop_contratos_log ADD COLUMN detalhes_json LONGTEXT NULL AFTER detalhes");
+  }
+}
+
+/**
+ * ✅ LOG ROBUSTO: garante que detalhes_json sempre vire STRING (nunca NULL por “engolir array”)
+ */
+function coh_log_contrato_change(mysqli $conn, int $contrato_id, string $acao, string $detalhes = '', $detalhes_json = null): void {
+  if ($contrato_id <= 0) return;
+  ensure_contratos_log_schema($conn);
+
+  if (session_status() === PHP_SESSION_NONE) @session_start();
+  $uid  = (int)($_SESSION['user_id'] ?? 0);
+  $dir  = (string)($_SESSION['diretoria'] ?? '');
+  if ($dir === 'DIRIM') $dir = 'DIRM';
+
+  $nome = '';
+  if (!empty($_SESSION['nome'])) {
+    $nome = (string)$_SESSION['nome'];
+  } else {
+    global $_USER;
+    if (!empty($_USER['nome'])) $nome = (string)$_USER['nome'];
+  }
+
+  // ✅ normaliza detalhes_json em STRING sempre
+  $dj = null;
+
+  if ($detalhes_json === null) {
+    $dj = json_encode(['campos'=>[], 'meta'=>['info'=>'sem detalhes_json']], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+  } elseif (is_string($detalhes_json)) {
+    $dj = trim($detalhes_json);
+  } else {
+    $dj = json_encode($detalhes_json, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+  }
+
+  if ($dj === null || $dj === '' || $dj === 'null' || $dj === false) {
+    $dj = json_encode(['campos'=>[], 'meta'=>['erro'=>'json_vazio', 'msg'=>json_last_error_msg()]], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+  }
+
+  if ($st = $conn->prepare("INSERT INTO emop_contratos_log (contrato_id,usuario_id,usuario_nome,diretoria,acao,detalhes,detalhes_json) VALUES (?,?,?,?,?,?,?)")) {
+    $st->bind_param('iisssss', $contrato_id, $uid, $nome, $dir, $acao, $detalhes, $dj);
+    if (!$st->execute()) {
+      error_log('[COH_LOG] Falha ao inserir em emop_contratos_log: '.$st->error);
+      error_log('[COH_LOG] dj_len='.(strlen((string)$dj)).' contrato_id='.$contrato_id.' acao='.$acao);
+    }
+    $st->close();
+  } else {
+    error_log('[COH_LOG] Prepare falhou: '.$conn->error);
   }
 }
 
 // =====================================================
-// POST — salvar direto (2/5) e workflow (1)
+// POST — Salvar Direto (Nível 5) e Workflow (Nível 1)
 // =====================================================
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
   $action = $_POST['action'] ?? '';
 
-  // Snapshot do contrato + colunas
+  // Snapshot do contrato
   $rowNow = [];
   if ($contrato_id > 0 && ($st=$conn->prepare("SELECT * FROM emop_contratos WHERE id=? LIMIT 1"))) {
     $st->bind_param("i",$contrato_id); $st->execute();
@@ -122,382 +303,537 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
   }
   $cols=[]; if ($rs=$conn->query("SHOW COLUMNS FROM emop_contratos")){ while($r=$rs->fetch_assoc()) $cols[]=$r['Field']; $rs->free(); }
 
-  // ===== Salvar direto (2/5) =====
-  if ($can_edit_immediately && in_array($action, ['salvar','salvar_direto'], true)) {
+  // LISTA DE COLUNAS IGNORADAS
+  $ignoredCols = [
+    'id', 'Percentual_Executado', 'Valor_Liquidado_Na_Medicao_RS', 'Valor_Liquidado_Acumulado',
+    'Medicao_Anterior_Acumulada_RS', 'Aditivos_RS', 'Contrato_Apos_Aditivo_Valor_Total_RS',
+    'Valor_Dos_Reajustes_RS', 'Valor_Total_Do_Contrato_Novo',
+    'Saldo_Contratual_Sem_Reajustes_RS', 'Saldo_Contratual_Com_Reajuste_RS'
+  ];
+
+  // ===== Salvar direto (SOMENTE Nível 5) =====
+  if ($action === 'salvar' || $action === 'salvar_direto') {
+    if (!$can_edit_immediately) {
+      flash_set('danger', 'Acesso negado: Seu nível de permissão não permite salvar alterações diretamente.');
+      header("Location: form_contratos.php?id=" . $contrato_id); exit;
+    }
+
+    $alteracoes_realizadas = [];
+    $diff_campos_json = []; // ✅ antes/depois por campo (para detalhes_json)
 
     try {
-      // ============================================
-      // UPDATE emop_contratos com os campos do form
-      // ============================================
       if ($contrato_id > 0 && !empty($cols)) {
-        $sets   = [];
-        $params = [];
-        $types  = '';
-
-        // Colunas numéricas/decimais (para normalizar 1.234,56 -> 1234.56)
-        $numericPrefixes = ['Valor_', 'Percentual_'];
-
-        // Colunas que NÃO devem ser atualizadas via POST (calculadas)
-        $skipCols = [
-          'id',
-          'Percentual_Executado',
-          'Valor_Liquidado_Na_Medicao_RS',
-          'Valor_Liquidado_Acumulado',
-          'Medicao_Anterior_Acumulada_RS'
-        ];
-
+        $sets = []; $params = []; $types = '';
         foreach ($cols as $c) {
-          // nunca atualiza a PK nem colunas calculadas
-          if (in_array($c, $skipCols, true)) continue;
-
-          // Só atualiza se veio no POST
+          if (in_array($c, $ignoredCols, true)) continue;
           if (!array_key_exists($c, $_POST)) continue;
 
           $v = $_POST[$c];
 
-          if (is_array($v)) {
-            // Evita problemas se algum campo vier como array
-            $v = json_encode($v, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+          // >>> TRATAMENTO ESPECIAL PARA FISCAIS EXTRAS (salva JSON limpo ou NULL)
+          if ($c === 'Fiscais_Extras') {
+            $arr = is_array($v) ? $v : [];
+            $arr = array_map('trim', $arr);
+            $arr = array_filter($arr, function($x){ return $x !== ''; });
+            $arr = array_values(array_unique($arr));
+            $v   = $arr ? json_encode($arr, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null;
           } else {
-            $v = trim((string)$v);
+            if (is_array($v)) $v = json_encode($v, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            else $v = trim((string)$v);
           }
 
-          // Detecta se é um campo "tipo data"
-          $isDateLike =
-            (stripos($c, '_Data') !== false) ||       // ..._Data...
-            (stripos($c, 'Data_') === 0) ||           // Data_...
-            preg_match('~_Data$~i', $c) ||            // ..._Data (fim)
-            in_array($c, [
-              'Data',
-              'Data_Inicio',
-              'Data_Fim',
-              'Data_Inicial',
-              'Data_Final'
-            ], true);
-
+          $isDateLike = (stripos($c, '_Data') !== false) || (stripos($c, 'Data_') === 0) || preg_match('~_Data$~i', $c) || in_array($c, ['Data','Data_Inicio','Data_Fim','Data_Inicial','Data_Final'], true);
           if ($isDateLike) {
-            // Campo de data: vazio -> NULL; dd/mm/aaaa -> aaaa-mm-dd
-            if ($v === '') {
-              $v = null; // grava NULL no banco
-            } elseif (preg_match('~^(\d{2})/(\d{2})/(\d{4})$~', $v, $mData)) {
-              $v = "{$mData[3]}-{$mData[2]}-{$mData[1]}";
-            }
+            if ($v === '') $v = null;
+            elseif (preg_match('~^(\d{2})/(\d{2})/(\d{4})$~', (string)$v, $mData)) $v = "{$mData[3]}-{$mData[2]}-{$mData[1]}";
           }
 
-          // Normaliza decimais para colunas que começam com Valor_ ou Percentual_
-          foreach ($numericPrefixes as $prefix) {
-            if (stripos($c, $prefix) === 0) {
-
-              // Vazio em campo numérico -> NULL
-              if ($v === '') {
-                $v = null;
-              } else {
-                // Remove "R$", espaços e qualquer coisa que não seja dígito, . , ou -
-                $vClean = preg_replace('/[^\d.,\-]/', '', $v); // "R$ 293.095.725,75" -> "293.095.725,75"
-
-                if ($vClean === '') {
-                  $v = null;
-                } else {
-                  // Trata padrão brasileiro:
-                  //  - se tiver . e , -> assume "1.234.567,89"
-                  //  - se só tiver , -> assume "123,45"
-                  if (strpos($vClean, ',') !== false && strpos($vClean, '.') !== false) {
-                    // Ex: 293.095.725,75 -> 293095725.75
-                    $vClean = str_replace('.', '', $vClean);
-                    $vClean = str_replace(',', '.', $vClean);
-                  } elseif (strpos($vClean, ',') !== false && strpos($vClean, '.') === false) {
-                    // Ex: 123,45 -> 123.45
-                    $vClean = str_replace(',', '.', $vClean);
-                  }
-
-                  // Se existir helper global, usa ele em cima do valor já limpo
-                  if (function_exists('coh_norm_decimal')) {
-                    $nv = coh_norm_decimal($vClean);
-                    if ($nv !== null && $nv !== '') {
-                      $v = $nv;
-                    } else {
-                      $v = $vClean;
-                    }
-                  } else {
-                    $v = $vClean;
-                  }
-                }
-              }
-
-              break; // já tratou como numérico, não precisa checar outros prefixos
-            }
+          if (strpos($c, 'Valor_') === 0 || strpos($c, 'Percentual_') === 0) {
+            $v = coh_clean_currency($v);
           }
 
-          $sets[]   = "`{$c}` = ?";
-          $params[] = $v;
-          $types   .= 's';
+          $oldVal = array_key_exists($c, $rowNow) ? $rowNow[$c] : null;
+
+          if (coh_values_differ($oldVal, $v, $c)) {
+            $nomeCampo = str_replace('_', ' ', $c);
+            $alteracoes_realizadas[] = "Campo {$nomeCampo} atualizado.";
+
+            // ✅ registra antes/depois para o histórico do GERENCIAMENTO
+            $diff_campos_json[$c] = [
+              'antes'  => $oldVal,
+              'depois' => $v,
+            ];
+          }
+
+          $sets[] = "`{$c}` = ?"; $params[] = $v; $types .= 's';
         }
 
         if ($sets) {
           $sqlU = "UPDATE emop_contratos SET " . implode(', ', $sets) . " WHERE id = ? LIMIT 1";
           if ($stU = $conn->prepare($sqlU)) {
-            $types   .= 'i';
-            $params[] = $contrato_id;
-
-            // bind_param dinâmico
+            $types .= 'i'; $params[] = $contrato_id;
             $stU->bind_param($types, ...$params);
             $stU->execute();
-
-            if ($stU->errno) {
-              $err = $stU->error;
-              $stU->close();
-              throw new RuntimeException("Erro ao atualizar contrato: " . $err);
-            }
             $stU->close();
-          } else {
-            throw new RuntimeException("Falha ao preparar UPDATE: " . $conn->error);
           }
         }
       }
 
-      // ============================================
-      // A partir daqui é o SEU código original
-      // (medições, aditivos, reajustes, etc.)
-      // ============================================
+      // Inserts (medições/aditivos/reajustes)
+      $m = coh_filter_items($get_array_from_post(['novas_medicoes_json','novas_medicoes']), 'medicao');
+      $a = coh_filter_items($get_array_from_post(['novos_aditivos_json','novos_aditivos']), 'aditivo');
+      $r = coh_filter_items($get_array_from_post(['novos_reajustes_json','novos_reajustes']), 'reajuste');
 
-      // Lotes vindos dos hidden JSONs (aceita *_json e sem sufixo)
-      $m_raw = $get_array_from_post(['novas_medicoes_json','novas_medicoes']);
-      $a     = $get_array_from_post(['novos_aditivos_json','novos_aditivos']);
-      $r     = $get_array_from_post(['novos_reajustes_json','novos_reajustes']);
-
-      // >>> FILTRO: só deixa medições com data preenchida (evita erro)
-      $m = [];
-      if (is_array($m_raw)) {
-        foreach ($m_raw as $it) {
-          $d = trim((string)($it['data_medicao'] ?? $it['data'] ?? ''));
-          if ($d !== '') $m[] = $it;
-        }
+      if ($m) {
+        coh_insert_medicoes_from_array($conn,$contrato_id,$m);
+        $alteracoes_realizadas[] = count($m) . " Novas Medições.";
+        $diff_campos_json['MEDICOES'] = ['antes' => null, 'depois' => (count($m) . ' novas medições')];
+      }
+      if ($a) {
+        coh_insert_aditivos_from_array($conn,$contrato_id,$a);
+        $alteracoes_realizadas[] = count($a) . " Novos Aditivos.";
+        $diff_campos_json['ADITIVOS'] = ['antes' => null, 'depois' => (count($a) . ' novos aditivos')];
+      }
+      if ($r) {
+        coh_insert_reajustes_from_array($conn,$contrato_id,$r);
+        $alteracoes_realizadas[] = count($r) . " Novos Reajustes.";
+        $diff_campos_json['REAJUSTES'] = ['antes' => null, 'depois' => (count($r) . ' novos reajustes')];
       }
 
-      if ($m) coh_insert_medicoes_from_array($conn,$contrato_id,$m);
-      if ($a) coh_insert_aditivos_from_array($conn,$contrato_id,$a);
-      if ($r) coh_insert_reajustes_from_array($conn,$contrato_id,$r);
-      
-      if (!empty($_POST['delete_medicao_id']))  coh_delete_medicao($conn,$contrato_id,(int)$_POST['delete_medicao_id']);
-      if (!empty($_POST['delete_aditivo_id']))  coh_delete_aditivo($conn,$contrato_id,(int)$_POST['delete_aditivo_id']);
-      if (!empty($_POST['delete_reajuste_id'])) coh_delete_reajuste($conn,$contrato_id,(int)$_POST['delete_reajuste_id']);
-
-      // ====== Medição UNITÁRIA (do modal) ======
-      $hasUnitMed =
-        isset($_POST['data_medicao']) ||
-        isset($_POST['valor_rs']) ||
-        isset($_POST['acumulado_rs']) ||
-        isset($_POST['percentual']) ||
-        isset($_POST['observacao']);
-
-      if ($hasUnitMed) {
-        $data_medicao = trim((string)($_POST['data_medicao'] ?? ''));
-        if ($data_medicao && preg_match('~^(\d{2})/(\d{2})/(\d{4})$~', $data_medicao, $m2)) {
-          $data_medicao = "{$m2[3]}-{$m2[2]}-{$m2[1]}";
+      // Recálculo
+      if ($contrato_id > 0) {
+        $baseContrato = 0.0;
+        if ($stB = $conn->prepare("SELECT COALESCE(Valor_Do_Contrato, 0) FROM emop_contratos WHERE id=?")) {
+          $stB->bind_param('i', $contrato_id);
+          $stB->execute();
+          $stB->bind_result($baseContrato);
+          $stB->fetch();
+          $stB->close();
         }
-        $valor_rs     = coh_norm_decimal((string)($_POST['valor_rs'] ?? ''));
-        $acumulado_rs = coh_norm_decimal((string)($_POST['acumulado_rs'] ?? ''));
-        $percentual   = coh_norm_decimal((string)($_POST['percentual'] ?? ''));
-        $observacao   = (string)($_POST['observacao'] ?? '');
 
-        // Calcula acumulado/% se vazio
-        if ($acumulado_rs === null || $percentual === null) {
-          $ult = coh_fetch_medicoes_with_prev($conn, $contrato_id);
-          $last_acum = 0.0;
-          if (!empty($ult)) {
-            $last = end($ult);
-            if ($last['acumulado_rs'] !== null) $last_acum = (float)$last['acumulado_rs'];
-            else { $s=0.0; foreach($ult as $mm) $s += (float)($mm['valor_rs'] ?? 0); $last_acum = $s; }
-          } else {
-            $sqlV = "SELECT COALESCE(Valor_Liquidado_Acumulado, Medicao_Anterior_Acumulada_RS, 0) AS base_acum FROM emop_contratos WHERE id=?";
-            if ($st2=$conn->prepare($sqlV)) { $st2->bind_param('i',$contrato_id); $st2->execute(); $r2=$st2->get_result()->fetch_assoc(); if ($r2) $last_acum=(float)$r2['base_acum']; $st2->close(); }
+        $totalAditivos = 0.0; $valorAposAditivos = 0.0;
+        if ($stA = $conn->prepare("SELECT valor_aditivo_total, valor_total_apos_aditivo FROM emop_aditivos WHERE contrato_id=? ORDER BY created_at ASC, id ASC")) {
+          $stA->bind_param('i', $contrato_id);
+          $stA->execute();
+          $resA = $stA->get_result();
+          while ($ra = $resA->fetch_assoc()) {
+            $totalAditivos += (float)($ra['valor_aditivo_total'] ?? 0);
+            $vApos = (float)($ra['valor_total_apos_aditivo'] ?? 0);
+            if ($vApos > 0) $valorAposAditivos = $vApos;
           }
-          $vMed = (float)($valor_rs ?? 0);
-          $novo_acum = $last_acum + $vMed;
-          if ($acumulado_rs === null) $acumulado_rs = number_format($novo_acum, 2, '.', '');
-
-          $sqlVTC = "SELECT COALESCE(Valor_Total_Do_Contrato_Novo, Valor_Do_Contrato, 0) AS vtc FROM emop_contratos WHERE id=?";
-          $vtc = 0.0;
-          if ($st2=$conn->prepare($sqlVTC)) { $st2->bind_param('i',$contrato_id); $st2->execute(); $r2=$st2->get_result()->fetch_assoc(); if ($r2) $vtc=(float)$r2['vtc']; $st2->close(); }
-          if ($percentual === null) $percentual = ($vtc > 0) ? number_format(($novo_acum / $vtc) * 100.0, 4, '.', '') : null;
+          $stA->close();
+        }
+        if ($valorAposAditivos <= 0 && ($baseContrato > 0 || $totalAditivos > 0)) {
+          $valorAposAditivos = $baseContrato + $totalAditivos;
         }
 
-        // Insere
-        coh_insert_medicoes_from_array($conn, $contrato_id, [[
-          'data_medicao'  => $data_medicao,
-          'valor_rs'      => $valor_rs,
-          'acumulado_rs'  => $acumulado_rs,
-          'percentual'    => $percentual,
-          'obs'           => $observacao,
-        ]]);
-
-        // Atualiza resumo no contrato
-        $vlr_med = (float)($valor_rs ?? 0);
-        $acum    = (float)($acumulado_rs ?? 0);
-        $sqlVTC = "SELECT COALESCE(Valor_Total_Do_Contrato_Novo, Valor_Do_Contrato, 0) AS vtc FROM emop_contratos WHERE id=?";
-        $vtc = 0.0;
-        if ($st2=$conn->prepare($sqlVTC)) { $st2->bind_param('i',$contrato_id); $st2->execute(); $r2=$st2->get_result()->fetch_assoc(); if ($r2) $vtc=(float)$r2['vtc']; $st2->close(); }
-        $perc_exec = $vtc > 0 ? ($acum / $vtc) * 100.0 : 0.0;
-
-        $sqlU2 = "UPDATE emop_contratos
-                  SET Valor_Liquidado_Na_Medicao_RS = ?,
-                      Valor_Liquidado_Acumulado     = ?,
-                      Percentual_Executado          = ?
-                  WHERE id = ?";
-        if ($st2 = $conn->prepare($sqlU2)) {
-          $v1 = number_format($vlr_med, 2, '.', '');
-          $v2 = number_format($acum,    2, '.', '');
-          $p  = number_format($perc_exec, 2, '.', '');
-          $st2->bind_param('sssi', $v1, $v2, $p, $contrato_id);
-          $st2->execute(); $st2->close();
+        $valorAposReajustes = 0.0;
+        if ($stR = $conn->prepare("SELECT valor_total_apos_reajuste FROM emop_reajustamento WHERE contrato_id=? ORDER BY created_at ASC, id ASC")) {
+          $stR->bind_param('i', $contrato_id);
+          $stR->execute();
+          $resR = $stR->get_result();
+          while ($rr = $resR->fetch_assoc()) {
+            $vAposR = (float)($rr['valor_total_apos_reajuste'] ?? 0);
+            if ($vAposR > 0) $valorAposReajustes = $vAposR;
+          }
+          $stR->close();
         }
+
+        $totalReajustes = 0.0;
+        if ($valorAposReajustes > 0) {
+          $totalReajustes = ($valorAposAditivos > 0)
+            ? ($valorAposReajustes - $valorAposAditivos)
+            : ($valorAposReajustes - ($baseContrato + $totalAditivos));
+          if ($totalReajustes < 0) $totalReajustes = 0.0;
+        }
+
+        $valorTotalAtualContrato = ($valorAposReajustes > 0)
+          ? $valorAposReajustes
+          : (($valorAposAditivos > 0) ? $valorAposAditivos : ($baseContrato + $totalAditivos + $totalReajustes));
+
+        $vtc = $valorTotalAtualContrato > 0 ? $valorTotalAtualContrato : $baseContrato;
+
+        $ult = coh_fetch_medicoes_with_prev($conn, $contrato_id);
+        if (!empty($ult)) {
+          $acum = 0.0;
+          foreach ($ult as $mm) {
+            if (isset($mm['acumulado_rs']) && is_numeric($mm['acumulado_rs'])) $acum = (float)$mm['acumulado_rs'];
+            else $acum += (float)($mm['valor_rs'] ?? 0);
+          }
+          $last = end($ult);
+          $vlr_med = (float)($last['valor_rs'] ?? 0);
+
+          // ✅ CORRIGE o parse error antigo e garante acumulado
+          if ($acum <= 0 && isset($last['acumulado_rs']) && is_numeric($last['acumulado_rs'])) {
+            $acum = (float)$last['acumulado_rs'];
+          }
+
+          $perc_exec = $vtc > 0 ? ($acum / $vtc) * 100.0 : 0.0;
+
+          $conn->query("UPDATE emop_contratos
+                        SET Valor_Liquidado_Na_Medicao_RS = '{$vlr_med}',
+                            Valor_Liquidado_Acumulado = '{$acum}',
+                            Percentual_Executado = '{$perc_exec}'
+                        WHERE id = {$contrato_id}");
+        }
+
+        $conn->query("UPDATE emop_contratos
+                      SET Aditivos_RS = '{$totalAditivos}',
+                          Contrato_Apos_Aditivo_Valor_Total_RS = '{$valorAposAditivos}',
+                          Valor_Dos_Reajustes_RS = '{$totalReajustes}',
+                          Valor_Total_Do_Contrato_Novo = '{$valorTotalAtualContrato}'
+                      WHERE id = {$contrato_id}");
       }
 
-      // ====== Aditivo UNITÁRIO (do modal) ======
-      $hasUnitAdit =
-        isset($_POST['numero_aditivo']) ||
-        isset($_POST['data']) ||
-        isset($_POST['tipo']) ||
-        isset($_POST['valor_aditivo_total']) ||
-        isset($_POST['valor_total_apos_aditivo']) ||
-        isset($_POST['observacao']);
+      // === REGISTRA AUDITORIA DA ALTERAÇÃO (APENAS SE HOUVER ALGUMA) ===
+      if (!empty($alteracoes_realizadas)) {
+        $detalhes_log = strip_tags(implode("\n", $alteracoes_realizadas));
 
-      if ($hasUnitAdit) {
-        $numero_aditivo           = trim((string)($_POST['numero_aditivo'] ?? ''));
-        $data                     = trim((string)($_POST['data'] ?? ''));
-        if ($data && preg_match('~^(\d{2})/(\d{2})/(\d{4})$~', $data, $mAd)) $data = "{$mAd[3]}-{$mAd[2]}-{$mAd[1]}";
-        $tipo                     = trim((string)($_POST['tipo'] ?? ''));
-        $valor_aditivo_total      = coh_norm_decimal((string)($_POST['valor_aditivo_total'] ?? ''));
-        $valor_total_apos_aditivo = coh_norm_decimal((string)($_POST['valor_total_apos_aditivo'] ?? ''));
-        $observacao               = (string)($_POST['observacao'] ?? '');
+        // ✅ gera JSON como STRING antes de gravar (pra nunca ficar NULL)
+        $detalhes_json_arr = [
+          'campos' => $diff_campos_json,
+          'meta'   => [
+            'medicoes_inseridas'  => is_array($m) ? count($m) : 0,
+            'aditivos_inseridos'  => is_array($a) ? count($a) : 0,
+            'reajustes_inseridos' => is_array($r) ? count($r) : 0,
+          ],
+        ];
 
-        coh_insert_aditivos_from_array($conn, $contrato_id, [[
-          'numero_aditivo'           => $numero_aditivo,
-          'data'                     => $data,
-          'tipo'                     => $tipo,
-          'valor_aditivo_total'      => $valor_aditivo_total,
-          'valor_total_apos_aditivo' => $valor_total_apos_aditivo,
-          'observacao'               => $observacao,
-        ]]);
+        $detalhes_json_str = json_encode($detalhes_json_arr, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+        if ($detalhes_json_str === false || $detalhes_json_str === null || trim((string)$detalhes_json_str) === '') {
+          $detalhes_json_str = json_encode(
+            ['campos'=>[], 'meta'=>['erro'=>'json_encode_failed', 'msg'=>json_last_error_msg()]],
+            JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES
+          );
+        }
+
+        coh_log_contrato_change($conn, $contrato_id, 'SALVAR_DIRETO', $detalhes_log, $detalhes_json_str);
       }
 
-      // ====== Reajuste UNITÁRIO (do modal) ======
-      $hasUnitReaj =
-        isset($_POST['indice']) ||
-        isset($_POST['percentual_reajuste']) ||
-        isset($_POST['percentual']) ||
-        isset($_POST['data_base']) ||
-        isset($_POST['valor_total_apos_reajuste']) ||
-        isset($_POST['observacao']);
-
-      if ($hasUnitReaj) {
-        $indice                    = trim((string)($_POST['indice'] ?? ''));
-        $percentual_in             = (string)($_POST['percentual_reajuste'] ?? ($_POST['percentual'] ?? ''));
-        $percentual                = coh_norm_decimal($percentual_in);
-        $data_base                 = trim((string)($_POST['data_base'] ?? ''));
-        if ($data_base && preg_match('~^(\d{2})/(\d{2})/(\d{4})$~', $data_base, $mRea)) $data_base = "{$mRea[3]}-{$mRea[2]}-{$mRea[1]}";
-        $valor_total_apos_reajuste = coh_norm_decimal((string)($_POST['valor_total_apos_reajuste'] ?? ''));
-        $observacao                = (string)($_POST['observacao'] ?? '');
-
-        coh_insert_reajustes_from_array($conn, $contrato_id, [[
-          'indice'                    => $indice,
-          'percentual'                => $percentual,
-          'data_base'                 => $data_base,
-          'valor_total_apos_reajuste' => $valor_total_apos_reajuste,
-          'observacao'                => $observacao,
-        ]]);
-      }
-
-      flash_set('success','Alterações salvas com sucesso.');
+      flash_set('success','Alterações salvas com sucesso (Gerenciamento).');
+      if (!empty($alteracoes_realizadas)) { $_SESSION['feedback_changes'] = $alteracoes_realizadas; }
+      header("Location: form_contratos.php?id=" . $contrato_id); exit;
 
     } catch (Throwable $e) {
       flash_set('danger','Erro ao salvar: '.$e->getMessage());
     }
   }
 
-  // ===== Workflow Fiscal (1): cria item na inbox =====
-  if (!$can_edit_immediately && $action === 'solicitar_aprovacao') {
-    // Diff de campos
-    $campos=[];
-    foreach($cols as $c){
-      if (!array_key_exists($c, $_POST)) continue;
-      $new = is_array($_POST[$c]) ? json_encode($_POST[$c], JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES) : (string)$_POST[$c];
-      $old = isset($rowNow[$c]) ? (string)$rowNow[$c] : null;
-      if (trim((string)$new) !== trim((string)$old)) $campos[$c] = $new;
+  // ===== Workflow Fiscal (Nível 1) =====
+  if ($action === 'solicitar_aprovacao') {
+    if (!$can_request_approval) {
+      flash_set('danger', 'Acesso negado: Apenas Fiscais (Nível 1) podem solicitar aprovação.');
+      header("Location: form_contratos.php?id=" . $contrato_id); exit;
     }
 
-    // Lê rascunhos aceitando *_json e sem sufixo
-    $m = $get_array_from_post(['novas_medicoes_json','novas_medicoes']);
-    $a = $get_array_from_post(['novos_aditivos_json','novos_aditivos']);
-    $r = $get_array_from_post(['novos_reajustes_json','novos_reajustes']);
+    // 1) Campos alterados do próprio contrato
+    $campos = [];
+    foreach ($cols as $c) {
+      if (in_array($c, $ignoredCols, true)) continue;
+      if (!array_key_exists($c, $_POST)) continue;
 
-    // Monta payload somente com o que existe
-    $payload = ['contrato_id'=>$contrato_id,'campos'=>$campos];
-    if ($m) $payload['novas_medicoes']  = $m;
-    if ($a) $payload['novos_aditivos']  = $a;
-    if ($r) $payload['novos_reajustes'] = $r;
-
-    if (empty($campos) && empty($m) && empty($a) && empty($r)) {
-      flash_set('warning','Nenhuma alteração detectada para solicitar aprovação.');
-    } else {
-      ensure_coordenador_inbox_schema($conn);
-
-      $dir = (string)($rowNow['Diretoria'] ?? $_POST['Diretoria'] ?? $user_dir);
-      if ($dir === 'DIRIM') $dir = 'DIRM';
-      $fiscal_id = (int)($_SESSION['user_id'] ?? 0);
-      $json = json_encode($payload, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
-
-      if ($st=$conn->prepare("INSERT INTO coordenador_inbox(contrato_id,diretoria,fiscal_id,payload_json,status) VALUES (?,?,?,?, 'PENDENTE')")) {
-        $st->bind_param("isis", $contrato_id, $dir, $fiscal_id, $json);
-        if ($st->execute()) {
-          $st->close();
-
-          // Disponibiliza payload para a página de sucesso listar
-          $APROV_PAYLOAD = $payload;
-          $_SESSION['APROV_PAYLOAD'] = $payload;
-
-          $HIDE_FORM = true;
-          require_once __DIR__ . '/php/solicitacao_aprov_sucesso.php';
-          exit;
-        }
-        $err = $st->error; $st->close();
-        error_log("[SIGCE] Falha ao registrar solicitacao (contrato {$contrato_id}) :: {$err}");
-        flash_set('danger','Falha ao registrar solicitação: '.$err);
+      if ($c === 'Fiscais_Extras') {
+        $arr = is_array($_POST[$c]) ? $_POST[$c] : [];
+        $arr = array_map('trim', $arr);
+        $arr = array_filter($arr, function($x){ return $x !== ''; });
+        $arr = array_values(array_unique($arr));
+        $new = $arr ? json_encode($arr, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) : null;
       } else {
-        error_log("[SIGCE] Falha ao PREPARAR INSERT no coordenador_inbox: ".$conn->error);
-        flash_set('danger','Falha ao preparar solicitação no banco: '.$conn->error);
+        $new = is_array($_POST[$c])
+          ? json_encode($_POST[$c], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+          : (string)$_POST[$c];
+      }
+
+      $old = isset($rowNow[$c]) ? (string)$rowNow[$c] : null;
+
+      if (coh_values_differ($old, $new, $c)) {
+        $campos[$c] = $new;
       }
     }
+
+    // 2) RASCUNHOS (Medições / Aditivos / Reajustes)
+    $novas_medicoes  = $get_array_from_post(['novas_medicoes_json','novas_medicoes']);
+    $novos_aditivos  = $get_array_from_post(['novos_aditivos_json','novos_aditivos']);
+    $novos_reajustes = $get_array_from_post(['novos_reajustes_json','novos_reajustes']);
+
+    // MEDIÇÕES (resumo)
+    if (!empty($novas_medicoes) && is_array($novas_medicoes)) {
+      $linhas = [];
+      foreach ($novas_medicoes as $m) {
+        if (!is_array($m)) continue;
+        $partes = [];
+
+        if (!empty($m['data_medicao'])) {
+          $d = $m['data_medicao'];
+          if (preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$d)) $d = date('d/m/Y', strtotime($d));
+          $partes[] = "Data: {$d}";
+        }
+        if (!empty($m['valor_rs']))      $partes[] = "Valor: {$m['valor_rs']}";
+        if (!empty($m['acumulado_rs']))  $partes[] = "Acumulado: {$m['acumulado_rs']}";
+        if (!empty($m['percentual']))    $partes[] = "%: {$m['percentual']}";
+        if (!empty($m['observacao']))    $partes[] = "Obs: {$m['observacao']}";
+
+        if ($partes) $linhas[] = implode(' | ', $partes);
+      }
+      if ($linhas) $campos['NOVAS_MEDICOES'] = implode("\n", $linhas);
+    }
+
+    // ADITIVOS (resumo)
+    if (!empty($novos_aditivos) && is_array($novos_aditivos)) {
+      $linhas = [];
+      foreach ($novos_aditivos as $a) {
+        if (!is_array($a)) continue;
+        $partes = [];
+
+        if (!empty($a['numero_aditivo'])) $partes[] = "Número: {$a['numero_aditivo']}";
+        if (!empty($a['data'])) {
+          $d = $a['data'];
+          if (preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$d)) $d = date('d/m/Y', strtotime($d));
+          $partes[] = "Data: {$d}";
+        }
+        if (!empty($a['tipo']))                 $partes[] = "Tipo: {$a['tipo']}";
+        if (!empty($a['valor_aditivo_total']))  $partes[] = "Valor: {$a['valor_aditivo_total']}";
+        if (!empty($a['valor_total_apos_aditivo'])) $partes[] = "Total após: {$a['valor_total_apos_aditivo']}";
+        if (!empty($a['novo_prazo']))           $partes[] = "Novo prazo: {$a['novo_prazo']}";
+        if (!empty($a['observacao']))           $partes[] = "Obs: {$a['observacao']}";
+
+        if ($partes) $linhas[] = implode(' | ', $partes);
+      }
+      if ($linhas) $campos['NOVOS_ADITIVOS'] = implode("\n", $linhas);
+    }
+
+    // REAJUSTES (resumo)
+    if (!empty($novos_reajustes) && is_array($novos_reajustes)) {
+      $linhas = [];
+      foreach ($novos_reajustes as $rj) {
+        if (!is_array($rj)) continue;
+        $partes = [];
+
+        if (!empty($rj['data_base'])) {
+          $d = $rj['data_base'];
+          if (preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$d)) $d = date('d/m/Y', strtotime($d));
+          $partes[] = "Data base: {$d}";
+        }
+        if (!empty($rj['percentual']))                $partes[] = "Percentual: {$rj['percentual']}";
+        if (!empty($rj['valor_total_apos_reajuste'])) $partes[] = "Total após: {$rj['valor_total_apos_reajuste']}";
+        if (!empty($rj['observacao']))                $partes[] = "Obs: {$rj['observacao']}";
+
+        if ($partes) $linhas[] = implode(' | ', $partes);
+      }
+      if ($linhas) $campos['NOVOS_REAJUSTES'] = implode("\n", $linhas);
+    }
+
+    // 3) Monta payload FINAL (contrato + listas completas)
+    $payload = [
+      'contrato_id'      => $contrato_id,
+      'campos'           => $campos,
+      'novas_medicoes'   => $novas_medicoes,
+      'novos_aditivos'   => $novos_aditivos,
+      'novos_reajustes'  => $novos_reajustes,
+    ];
+
+    // 4) Grava na inbox do Coordenador
+    ensure_coordenador_inbox_schema($conn);
+    $dir = (string)($rowNow['Diretoria'] ?? $_POST['Diretoria'] ?? $user_dir);
+    if ($dir === 'DIRIM') $dir = 'DIRM';
+
+    $fiscal_id = (int)($_SESSION['user_id'] ?? 0);
+    $json = json_encode($payload, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+
+    $review_id_post = (int)($_POST['review_id'] ?? $_GET['review_id'] ?? 0);
+
+    if ($review_id_post > 0) {
+      $st = $conn->prepare("UPDATE coordenador_inbox SET payload_json=?, status='PENDENTE', created_at=NOW(), updated_at=NULL WHERE id=? AND fiscal_id=?");
+      if ($st) $st->bind_param("sii", $json, $review_id_post, $fiscal_id);
+    } else {
+      $st = $conn->prepare("INSERT INTO coordenador_inbox(contrato_id,diretoria,fiscal_id,payload_json,status) VALUES (?,?,?,?, 'PENDENTE')");
+      if ($st) $st->bind_param("isis", $contrato_id, $dir, $fiscal_id, $json);
+    }
+
+    if ($st && $st->execute()) {
+      $_SESSION['APROV_PAYLOAD'] = $payload;
+      $HIDE_FORM = true;
+      require_once __DIR__ . '/php/solicitacao_aprov_sucesso.php';
+      exit;
+    }
+    if ($st) $st->close();
   }
 }
 
-// ===== SELECT do contrato (com escopo) =====
+// ===== SELECT e Layout =====
 $row = [];
-$id  = $contrato_id = (int)$contrato_id;
+$id = $contrato_id = (int)$contrato_id;
+$review_id = (int)($_GET['review_id'] ?? 0);
+$draft_lists = ['medicoes'=>[], 'aditivos'=>[], 'reajustes'=>[]];
+$lastLog = null;
+
+// 1. Carrega dados originais do contrato
 if ($contrato_id > 0) {
   $alias = 'c';
   $whereScope = build_scope_for_select_simple($conn, $alias, $user_level);
   if ($st = $conn->prepare("SELECT {$alias}.* FROM emop_contratos {$alias} WHERE {$alias}.id=? AND ({$whereScope}) LIMIT 1")) {
     $st->bind_param('i', $contrato_id); $st->execute();
-    $rs = $st->get_result(); $row = ($rs && $rs->num_rows) ? $rs->fetch_assoc() : []; $st->close();
+    $rs = $st->get_result();
+    $row = ($rs && $rs->num_rows) ? $rs->fetch_assoc() : [];
+    $st->close();
   }
 }
 
-// ===== Layout =====
+// 2. LÓGICA DE REVISÃO: Se houver review_id, busca o rascunho e sobrescreve
+$highlight_fields = [];
+
+if ($review_id > 0) {
+  if ($st = $conn->prepare("SELECT payload_json FROM coordenador_inbox WHERE id = ?")) {
+    $st->bind_param('i', $review_id);
+    $st->execute();
+    $resRev = $st->get_result();
+    if ($rowRev = $resRev->fetch_assoc()) {
+      $payload = json_decode($rowRev['payload_json'], true);
+
+      if (!empty($payload['campos']) && is_array($payload['campos'])) {
+        foreach ($payload['campos'] as $key => $val) {
+          $row[$key] = $val;
+          $row[strtolower($key)] = $val;
+          $row[strtoupper($key)] = $val;
+          $capitalized = str_replace(' ', '_', ucwords(str_replace('_', ' ', strtolower($key))));
+          $row[$capitalized] = $val;
+
+          $highlight_fields[] = $key;
+          $highlight_fields[] = strtolower($key);
+          $highlight_fields[] = $capitalized;
+        }
+        $_SESSION['flash_messages'][] = ['type'=>'warning', 'message'=>'MODO DE REVISÃO: Corrija os campos destacados em vermelho.'];
+      }
+
+      if (!empty($payload['novas_medicoes']))  $draft_lists['medicoes']  = $payload['novas_medicoes'];
+      if (!empty($payload['novos_aditivos']))  $draft_lists['aditivos']  = $payload['novos_aditivos'];
+      if (!empty($payload['novos_reajustes'])) $draft_lists['reajustes'] = $payload['novos_reajustes'];
+    }
+    $st->close();
+  }
+}
+
+// 3. Carrega última alteração registrada na auditoria (se existir)
+if ($contrato_id > 0) {
+  ensure_contratos_log_schema($conn);
+  if ($st = $conn->prepare("SELECT contrato_id, usuario_nome, diretoria, acao, detalhes, detalhes_json, created_at
+                            FROM emop_contratos_log
+                            WHERE contrato_id=?
+                            ORDER BY created_at DESC, id DESC
+                            LIMIT 1")) {
+    $st->bind_param('i', $contrato_id);
+    $st->execute();
+    $rsLog = $st->get_result();
+    if ($rsLog && $rsLog->num_rows) $lastLog = $rsLog->fetch_assoc();
+    $st->close();
+  }
+}
+
 require_once __DIR__ . '/partials/header.php';
 require_once __DIR__ . '/partials/topbar.php';
 require_once __DIR__ . '/partials/sidebar.php';
 
 echo '<main class="container my-4">';
+if ($contrato_id > 0 && empty($row)) echo '<div class="alert alert-warning mb-3">Contrato não encontrado ou sem permissão.</div>';
 
-if ($contrato_id > 0 && empty($row)) {
-  echo '<div class="alert alert-warning">Contrato não encontrado ou você não tem permissão para visualizá-lo.</div>';
+if (isset($_SESSION['feedback_changes']) && is_array($_SESSION['feedback_changes'])) {
+  echo '<div class="alert alert-info alert-dismissible fade show shadow-sm mb-3"><h6 class="alert-heading">Resumo das alterações:</h6><ul class="mb-0 small">';
+  foreach ($_SESSION['feedback_changes'] as $msg) echo "<li>{$msg}</li>";
+  echo '</ul><button type="button" class="btn-close" data-bs-dismiss="alert"></button></div>';
+  unset($_SESSION['feedback_changes']);
+}
+if (isset($_SESSION['flash_messages'])) {
+  foreach ($_SESSION['flash_messages'] as $f) {
+    $type = ($f['type'] === 'error') ? 'danger' : $f['type'];
+    echo '<div class="alert alert-'.$type.' alert-dismissible fade show mb-3">'.$f['message'].'<button type="button" class="btn-close" data-bs-dismiss="alert"></button></div>';
+  }
+  unset($_SESSION['flash_messages']);
 }
 
 if (!$HIDE_FORM && ($contrato_id || $is_new)) {
   require_once __DIR__ . '/partials/form_emop_contratos.php';
+
+  // === RODAPÉ: INFORMAÇÕES DA ÚLTIMA ALTERAÇÃO DO CONTRATO ===
+  if ($contrato_id > 0 && !empty($lastLog)) {
+
+    // Formata data
+    $dtFmt = '';
+    if (!empty($lastLog['created_at'])) {
+      $ts = strtotime($lastLog['created_at']);
+      if ($ts) $dtFmt = date('d/m/Y \à\s H:i', $ts);
+    }
+
+    // ✅ pega "último campo" preferencialmente do detalhes_json (antes/depois)
+    $ultimoCampo = '';
+    $dj = null;
+    if (!empty($lastLog['detalhes_json'])) {
+      $dj = json_decode((string)$lastLog['detalhes_json'], true);
+    }
+    if (is_array($dj) && !empty($dj['campos']) && is_array($dj['campos'])) {
+      $keys = array_keys($dj['campos']);
+      if ($keys) {
+        $kLast = (string)end($keys);
+        $ultimoCampo = str_replace('_', ' ', $kLast);
+      }
+    }
+
+    // fallback antigo: usa última linha de "detalhes"
+    if ($ultimoCampo === '' && !empty($lastLog['detalhes'])) {
+      $detRaw   = (string)$lastLog['detalhes'];
+      $detLines = preg_split('/\r\n|\r|\n/', $detRaw);
+      if (is_array($detLines) && count($detLines) > 0) {
+        $ultimoCampo = trim((string)end($detLines));
+      }
+    }
+
+    // Renderiza o card escondido (será reposicionado via JS logo após a seção de medições)
+    echo '<section id="contrato-last-change" class="mt-3 mb-2 d-none">';
+    echo '  <div class="card border-0 shadow-sm">';
+    echo '    <div class="card-body py-2 px-3">';
+    echo '      <small class="text-muted d-block mb-1">';
+    echo '        <i class="bi bi-clock-history me-1"></i>Última alteração registrada deste contrato';
+    echo '      </small>';
+
+    echo '      <div class="small">';
+    $nome = trim((string)($lastLog['usuario_nome'] ?? ''));
+    $dir  = trim((string)($lastLog['diretoria'] ?? ''));
+    if ($nome === '') $nome = 'Usuário não identificado';
+    echo e($nome);
+    if ($dir !== '') echo ' — Diretoria ' . e($dir);
+    if ($dtFmt !== '') echo ' — ' . e($dtFmt);
+    echo '      </div>';
+
+    if ($ultimoCampo !== '') {
+      echo '      <div class="small text-muted mt-1">';
+      echo e($ultimoCampo);
+      echo '      </div>';
+    }
+
+    echo '    </div>';
+    echo '  </div>';
+    echo '</section>';
+  }
 } else {
   require_once __DIR__ . '/partials/form_contratos_busca.php';
+}
+
+// --- Injeta o ID da revisão no formulário HTML ---
+if (isset($review_id) && $review_id > 0) {
+  echo "<script>
+  document.addEventListener('DOMContentLoaded', function(){
+    var f = document.querySelector('form[data-form=\"emop-contrato\"]') || document.getElementById('coh-form');
+    if(f) {
+      var i = document.createElement('input');
+      i.type='hidden'; i.name='review_id'; i.value='{$review_id}';
+      f.appendChild(i);
+
+      var alertDiv = document.createElement('div');
+      alertDiv.className = 'alert alert-warning fixed-bottom m-3 shadow';
+      alertDiv.innerHTML = '<strong>Modo de Revisão:</strong> Você está corrigindo a solicitação #{$review_id}.';
+      document.body.appendChild(alertDiv);
+    }
+  });
+  </script>";
 }
 
 echo '</main>';
@@ -505,164 +841,22 @@ echo '</main>';
 require_once __DIR__ . '/partials/modal_coord_inbox.php';
 require_once __DIR__ . '/partials/footer.php';
 
-// ===== JS mínimo: define action, garante contrato_id e injeta rascunhos no POST =====
-?>
-<script>
-document.addEventListener('DOMContentLoaded', function(){
-  var form = document.querySelector('form[data-form="emop-contrato"]')
-          || document.getElementById('form-emop-contrato')
-          || document.getElementById('coh-form')
-          || document.querySelector('main form');
+/**
+ * ✅ Dados para o JS externo
+ */
+$__draft    = $draft_lists ?? ['medicoes'=>[], 'aditivos'=>[], 'reajustes'=>[]];
+$__changed  = $highlight_fields ?? [];
+$__reviewId = (int)($review_id ?? 0);
 
-  var btnSolicitar = document.getElementById('btnSolicitarAprovacao')
-        || document.querySelector('[data-action="solicitar-aprovacao"]')
-        || document.querySelector('.btn-solicitar-aprovacao');
+$__jsFile = __DIR__ . '/assets/js/form_contratos.js';
+$__v = is_file($__jsFile) ? (int)@filemtime($__jsFile) : time();
 
-  var btnSalvar = document.getElementById('btnSalvarContrato')
-        || document.querySelector('[data-action="salvar"]')
-        || document.querySelector('.btn-salvar-contrato');
+echo '<div id="coh-page-data" class="d-none"'
+   . ' data-draft="'   . e(json_encode($__draft,   JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES)) . '"'
+   . ' data-changed="' . e(json_encode($__changed, JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES)) . '"'
+   . ' data-review-id="'. (int)$__reviewId . '"'
+   . ' data-can-edit="'. ($can_edit_immediately ? '1' : '0') . '"'
+   . ' data-can-req="'.  ($can_request_approval ? '1' : '0') . '"'
+   . '></div>';
 
-  if (!form) return;
-
-  var hidden = form.querySelector('input[name="action"]');
-  if (!hidden) { hidden = document.createElement('input'); hidden.type='hidden'; hidden.name='action'; form.appendChild(hidden); }
-
-  function ensureCid(){
-    if (!form.querySelector('input[name="contrato_id"]')) {
-      var idInput = document.createElement('input');
-      idInput.type = 'hidden';
-      idInput.name = 'contrato_id';
-      idInput.value = String(<?php echo (int)$contrato_id; ?>);
-      form.appendChild(idInput);
-    }
-  }
-
-  // >>> garante que os três JSONs de rascunho existam dentro do <form> e preenchidos
-  function ensureDraftInputsAndFill(){
-    try {
-      var med = form.querySelector('input[name="novas_medicoes_json"]');
-      var adi = form.querySelector('input[name="novos_aditivos_json"]');
-      var rea = form.querySelector('input[name="novos_reajustes_json"]');
-
-      function mk(name){ var el=document.createElement('input'); el.type='hidden'; el.name=name; return el; }
-      if (!med) { med = mk('novas_medicoes_json'); form.appendChild(med); }
-      if (!adi) { adi = mk('novos_aditivos_json'); form.appendChild(adi); }
-      if (!rea) { rea = mk('novos_reajustes_json'); form.appendChild(rea); }
-
-      var D = (window.COH && COH.draft) ? COH.draft : {medicoes:[],aditivos:[],reajustes:[]};
-      med.value = JSON.stringify(D.medicoes || []);
-      adi.value = JSON.stringify(D.aditivos || []);
-      rea.value = JSON.stringify(D.reajustes || []);
-    } catch(e) { /* silencioso */ }
-  }
-
-  if (btnSolicitar) {
-    btnSolicitar.addEventListener('click', function(e){
-      e.preventDefault();
-      hidden.value = 'solicitar_aprovacao';
-      ensureCid();
-      ensureDraftInputsAndFill();
-      form.submit();
-    });
-  }
-  <?php if ($can_edit_immediately): ?>
-  if (btnSalvar) {
-    btnSalvar.addEventListener('click', function(e){
-      e.preventDefault();
-      hidden.value = 'salvar';
-      ensureCid();
-      ensureDraftInputsAndFill();
-      form.submit();
-    });
-  }
-  <?php endif; ?>
-
-  // Fallback ENTER
-  form.addEventListener('submit', function(){
-    ensureDraftInputsAndFill();
-  }, true);
-});
-</script>
-
-<!-- HOTFIX rascunho -->
-<script>
-(function () {
-  if (!window.COH || !COH.draft) return;
-
-  let lockUntil = 0;
-  function canRun() {
-    const now = Date.now();
-    if (now < lockUntil) return false;
-    lockUntil = now + 800;
-    return true;
-  }
-  function trim(s){ return (s ?? '').toString().trim(); }
-  function sameObj(a,b){ try { return JSON.stringify(a) === JSON.stringify(b); } catch(e){ return false; } }
-  function pushUnique(arr, obj){
-    const last = arr[arr.length - 1];
-    if (!last || !sameObj(last, obj)) arr.push(obj);
-  }
-  function renderMed(){ if (window.cohRenderDraft) window.cohRenderDraft('draft-list-medicoes',  COH.draft.medicoes,  'empty-medicoes'); }
-  function renderAdi(){ if (window.cohRenderDraft) window.cohRenderDraft('draft-list-aditivos',  COH.draft.aditivos,  'empty-aditivos'); }
-  function renderRea(){ if (window.cohRenderDraft) window.cohRenderDraft('draft-list-reajustes', COH.draft.reajustes, 'empty-reajustes'); }
-  function syncHidden(){ if (window.cohSetHiddenDraft) window.cohSetHiddenDraft(); }
-
-  window.cohAddMedicao = function(p){
-    if (!canRun()) return;
-    const payload = {
-      data_medicao : trim(p?.data_medicao),
-      valor_rs     : trim(p?.valor_rs),
-      acumulado_rs : trim(p?.acumulado_rs),
-      percentual   : trim(p?.percentual),
-      observacao   : trim(p?.observacao),
-    };
-    const todosVazios = !payload.data_medicao && !payload.valor_rs && !payload.acumulado_rs && !payload.percentual && !payload.observacao;
-    if (todosVazios) return;
-    const obj = Object.assign({
-      _label: `Medição de ${payload.data_medicao || ''}`,
-      _desc:  `Valor: ${payload.valor_rs || ''} · Percentual: ${payload.percentual || ''}`
-    }, payload);
-    pushUnique(COH.draft.medicoes, obj);
-    syncHidden(); renderMed();
-  };
-
-  window.cohAddAditivo = function(p){
-    if (!canRun()) return;
-    const payload = {
-      numero_aditivo           : trim(p?.numero_aditivo),
-      data                     : trim(p?.data),
-      tipo                     : trim(p?.tipo),
-      valor_aditivo_total      : trim(p?.valor_aditivo_total),
-      valor_total_apos_aditivo : trim(p?.valor_total_apos_aditivo),
-      observacao               : trim(p?.observacao),
-    };
-    const todosVazios = !payload.numero_aditivo && !payload.data && !payload.tipo && !payload.valor_aditivo_total && !payload.valor_total_apos_aditivo && !payload.observacao;
-    if (todosVazios) return;
-    const obj = Object.assign({
-      _label: `Aditivo ${payload.numero_aditivo || ''} ${payload.tipo ? `(${payload.tipo})` : ''}`,
-      _desc:  `Data: ${payload.data || ''} · Valor: ${payload_aditivo_total || ''}`
-    }, payload);
-    pushUnique(COH.draft.aditivos, obj);
-    syncHidden(); renderAdi();
-  };
-
-  window.cohAddReajuste = function(p){
-    if (!canRun()) return;
-    const payload = {
-      indice                    : trim(p?.indice),
-      percentual                : trim(p?.percentual),
-      data_base                 : trim(p?.data_base),
-      valor_total_apos_reajuste : trim(p?.valor_total_apos_reajuste),
-      observacao                : trim(p?.observacao),
-    };
-    const todosVazios = !payload.indice && !payload.percentual && !payload.data_base && !payload.valor_total_apos_reajuste && !payload.observacao;
-    if (todosVazios) return;
-    const obj = Object.assign({
-      _label: `Reajuste ${payload.indice || ''}`,
-      _desc:  `Percentual: ${payload.percentual || ''} · Data-base: ${payload.data_base || ''}`
-    }, payload);
-    pushUnique(COH.draft.reajustes, obj);
-    syncHidden(); renderRea();
-  };
-})();
-</script>
+echo '<script src="/assets/js/form_contratos.js?v=' . $__v . '"></script>';
